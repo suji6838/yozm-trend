@@ -25,7 +25,8 @@ const RSI_OVERHEAT = 70; // 이상이면 과열 → 추격 매수 대신 대기
 const RSI_WEAK = 45; // 미만이면 20일선 위라도 힘이 약함 → 대기
 const MA20_GAP_OVERHEAT_PCT = 10; // 20일선 대비 이격 +10% 이상 → 과열
 const BREAKOUT_LOOKBACK = 3; // 최근 3거래일 안에 20일선을 상향 돌파했으면 "돌파 초기"
-const BREAKOUT_VOLUME_RATIO = 1.2; // 돌파로 인정할 거래량(20일 평균 대비)
+const BREAKOUT_VOLUME_RATIO = 1.0; // 돌파일 거래량이 20일 평균 이상이면 돌파로 인정
+const BREAKOUT_SURGE_LIMIT_PCT = 15; // 돌파 종목은 당일 +15% 미만까지 과열로 보지 않음
 const PICKS_PER_MARKET = 3;
 const WAIT_PER_MARKET = 3;
 
@@ -119,12 +120,20 @@ function trendSignals(closes: number[], volumes: number[]) {
     }
   }
   const avgVolume20 = sma(volumes.slice(0, -1), 20);
+  // 돌파한 그날의 거래량(직전 20일 평균 대비). 돌파 다음날 거래량이 줄어도 돌파 자체는 인정.
+  let breakoutVolumeRatio = 0;
+  if (breakoutDaysAgo !== null) {
+    const j = volumes.length - 1 - breakoutDaysAgo;
+    const avg = sma(volumes.slice(0, j), 20);
+    breakoutVolumeRatio = avg > 0 ? volumes[j] / avg : 0;
+  }
   return {
     aboveMa20,
     aboveMa60: last > sma(closes, 60),
     ma20Rising: ma20Now > sma(closes.slice(0, -5), 20),
     ma20GapPct: (last / ma20Now - 1) * 100,
     breakoutDaysAgo,
+    breakoutVolumeRatio,
     rsi: rsi(closes),
     volumeRatio: avgVolume20 > 0 ? volumes[volumes.length - 1] / avgVolume20 : 0,
     return20d: (last / closes[closes.length - 21] - 1) * 100,
@@ -151,8 +160,16 @@ function classifySignal(
 ): { signal: CospickSignal; label: string } | null {
   if (!s.aboveMa20) return null;
 
+  // 20일선 돌파 초기(최근 3거래일 내, 돌파일 거래량 평균 이상). 돌파일은 보통 크게 오르는
+  // 날이라 일반 급등 기준(+5%)을 그대로 쓰면 돌파 종목을 전부 놓친다(11/30 일제 돌파 때
+  // 실제로 그랬음). 그래서 돌파 종목은 +15% 미만이면 과열로 보지 않는다. 대신 20일선에서
+  // 10% 이상 벌어졌거나 RSI 70 이상이면 이미 늦은 것으로 보고 대기.
+  const breakout =
+    s.breakoutDaysAgo !== null && s.breakoutVolumeRatio >= BREAKOUT_VOLUME_RATIO;
+  const surgeLimit = breakout ? BREAKOUT_SURGE_LIMIT_PCT : SURGE_LIMIT_PCT;
+
   const overheatReasons: string[] = [];
-  if (changePct >= SURGE_LIMIT_PCT) overheatReasons.push(`당일 +${changePct.toFixed(1)}% 급등`);
+  if (changePct >= surgeLimit) overheatReasons.push(`당일 +${changePct.toFixed(1)}% 급등`);
   if (s.rsi !== null && s.rsi >= RSI_OVERHEAT) overheatReasons.push(`RSI ${s.rsi.toFixed(0)}`);
   if (s.ma20GapPct >= MA20_GAP_OVERHEAT_PCT) {
     overheatReasons.push(`20일선 대비 +${s.ma20GapPct.toFixed(1)}% 이격`);
@@ -162,19 +179,18 @@ function classifySignal(
   }
 
   const confirmedUptrend = s.aboveMa60 && s.ma20Rising && (s.rsi ?? 50) >= RSI_WEAK;
-  const volumeBreakout = s.breakoutDaysAgo !== null && s.volumeRatio >= BREAKOUT_VOLUME_RATIO;
 
+  if (breakout) {
+    const when = s.breakoutDaysAgo === 0 ? "오늘" : `${s.breakoutDaysAgo}일 전`;
+    const vol = `거래량 ${s.breakoutVolumeRatio.toFixed(1)}배`;
+    return confirmedUptrend && indexAboveMa20
+      ? { signal: "buy", label: `${when} 20일선 돌파(${vol}), 상승 추세 — 매수 후보` }
+      : { signal: "split", label: `${when} 20일선 돌파(${vol}) 추세 초기 — 분할매수 후보` };
+  }
   if (confirmedUptrend) {
     return indexAboveMa20
       ? { signal: "buy", label: "상승 추세 확인 — 매수 후보" }
       : { signal: "split", label: "종목 상승 추세 확인, 시장은 약세 — 분할매수 후보" };
-  }
-  if (volumeBreakout) {
-    const when = s.breakoutDaysAgo === 0 ? "오늘" : `${s.breakoutDaysAgo}일 전`;
-    return {
-      signal: "split",
-      label: `${when} 20일선 거래량 동반 돌파(추세 초기) — 분할매수 후보`,
-    };
   }
 
   const missing: string[] = [];
@@ -249,6 +265,7 @@ export type CospickCandidate = {
   caution?: string; // 예전 스냅샷 호환용(급락/유동성 부족 주의 종목)
   signal?: CospickSignal; // 12/3 도입 — 매수/분할매수/대기
   signalLabel?: string;
+  breakout?: boolean; // 최근 3거래일 내 거래량 동반 20일선 돌파
 };
 
 export type CospickSnapshot = {
@@ -333,6 +350,8 @@ async function evaluateCandidate(
       caution: exclusionReason ?? undefined,
       signal: verdict?.signal,
       signalLabel: verdict?.label,
+      breakout:
+        signals.breakoutDaysAgo !== null && signals.breakoutVolumeRatio >= BREAKOUT_VOLUME_RATIO,
     },
     signals,
   };
@@ -380,7 +399,9 @@ async function pickMarketCandidates(
     .filter((c) => c.signal)
     .sort(
       (a, b) =>
-        SIGNAL_RANK[a.signal!] - SIGNAL_RANK[b.signal!] || b.score.total - a.score.total,
+        SIGNAL_RANK[a.signal!] - SIGNAL_RANK[b.signal!] ||
+        Number(!!b.breakout) - Number(!!a.breakout) ||
+        b.score.total - a.score.total,
     );
 
   return {
