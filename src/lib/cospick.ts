@@ -13,10 +13,21 @@ import {
 // 이번 단계에서는 일별 시세로 계산 가능한 것만 반영:
 //   A 추세(20) 전부, B 거래량 중 수급 제외 2개 항목(10/20), E 시장분위기 중 지수 20일선(5/15)
 // → 1단계 만점은 35점. 수급/장중분봉/뉴스는 2단계에서 추가 예정.
+// 12/3: 모멘텀(RSI 건전 구간 5점)을 더해 만점 40점.
 const TREND_MAX = 20;
 const VOLUME_MAX = 10;
+const MOMENTUM_MAX = 5;
 const MARKET_MOOD_MAX = 5;
-export const COSPICK_SCORE_MAX = TREND_MAX + VOLUME_MAX + MARKET_MOOD_MAX;
+export const COSPICK_SCORE_MAX = TREND_MAX + VOLUME_MAX + MOMENTUM_MAX + MARKET_MOOD_MAX;
+
+// 종목별 신호 판정 기준
+const RSI_OVERHEAT = 70; // 이상이면 과열 → 추격 매수 대신 대기
+const RSI_WEAK = 45; // 미만이면 20일선 위라도 힘이 약함 → 대기
+const MA20_GAP_OVERHEAT_PCT = 10; // 20일선 대비 이격 +10% 이상 → 과열
+const BREAKOUT_LOOKBACK = 3; // 최근 3거래일 안에 20일선을 상향 돌파했으면 "돌파 초기"
+const BREAKOUT_VOLUME_RATIO = 1.2; // 돌파로 인정할 거래량(20일 평균 대비)
+const PICKS_PER_MARKET = 3;
+const WAIT_PER_MARKET = 3;
 
 const TRADING_VALUE_MIN = 30_000_000_000; // 300억: 이 미만이면 매수금지
 const TRADING_VALUE_GOOD = 100_000_000_000; // 1,000억: B 거래대금 가점 기준
@@ -24,7 +35,6 @@ const TRADING_VALUE_GOOD = 100_000_000_000; // 1,000억: B 거래대금 가점 �
 // 오른 종목이 계속 추천돼 고점 추격 매수가 되던 문제로 낮춤(해외판도 같은 값 사용).
 export const SURGE_LIMIT_PCT = 5;
 const CRASH_LIMIT_PCT = -7; // 당일 -7% 이하 급락 → 매수금지
-const WATCHLIST_PER_MARKET = 2; // 하락장에서 시장별로 보여줄 관심 종목 수
 
 // 통화 무관 순수 함수라 해외판(cospickOverseas.ts)에서도 그대로 재사용한다.
 export function sma(values: number[], period: number) {
@@ -69,19 +79,110 @@ export function scoreTrend(closes: number[]) {
   return { score, reasons };
 }
 
-function trendSignals(closes: number[]) {
+// Wilder 방식 RSI(14). 데이터가 부족하면 null.
+export function rsi(closes: number[], period = 14): number | null {
+  if (closes.length <= period) return null;
+  let gain = 0;
+  let loss = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff >= 0) gain += diff;
+    else loss -= diff;
+  }
+  let avgGain = gain / period;
+  let avgLoss = loss / period;
+  for (let i = period + 1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    avgGain = (avgGain * (period - 1) + Math.max(diff, 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + Math.max(-diff, 0)) / period;
+  }
+  if (avgLoss === 0) return 100;
+  return 100 - 100 / (1 + avgGain / avgLoss);
+}
+
+function trendSignals(closes: number[], volumes: number[]) {
   const last = closes[closes.length - 1];
   const ma20Now = sma(closes, 20);
-  const dailyReturns = closes.slice(-21).flatMap((close, i, recent) =>
-    i === 0 ? [] : [(close / recent[i - 1] - 1) * 100],
-  );
+  const aboveMa20 = last > ma20Now;
+  // k거래일 전 종가가 그때의 20일선 아래였는지
+  const wasBelowMa20 = (k: number) => {
+    const past = closes.slice(0, closes.length - k);
+    return past[past.length - 1] <= sma(past, 20);
+  };
+  let breakoutDaysAgo: number | null = null;
+  if (aboveMa20) {
+    for (let k = 1; k <= BREAKOUT_LOOKBACK; k++) {
+      if (wasBelowMa20(k)) {
+        breakoutDaysAgo = k - 1; // 0 = 오늘 돌파
+        break;
+      }
+    }
+  }
+  const avgVolume20 = sma(volumes.slice(0, -1), 20);
   return {
-    aboveMa20: last > ma20Now,
+    aboveMa20,
     aboveMa60: last > sma(closes, 60),
     ma20Rising: ma20Now > sma(closes.slice(0, -5), 20),
+    ma20GapPct: (last / ma20Now - 1) * 100,
+    breakoutDaysAgo,
+    rsi: rsi(closes),
+    volumeRatio: avgVolume20 > 0 ? volumes[volumes.length - 1] / avgVolume20 : 0,
     return20d: (last / closes[closes.length - 21] - 1) * 100,
-    volatility: Math.sqrt(sma(dailyReturns.map((r) => r * r), dailyReturns.length)),
   };
+}
+
+function scoreMomentum(rsiValue: number | null) {
+  if (rsiValue === null) return { score: 0, reasons: [] as string[] };
+  if (rsiValue >= 50 && rsiValue < RSI_OVERHEAT) {
+    return { score: MOMENTUM_MAX, reasons: [`RSI ${rsiValue.toFixed(0)} — 건전한 상승 탄력`] };
+  }
+  return { score: 0, reasons: [`RSI ${rsiValue.toFixed(0)}`] };
+}
+
+export type CospickSignal = "buy" | "split" | "wait";
+
+// 시장 추세와 종목 신호를 분리해서 판정한다. 시장이 약해도 종목 자체 상승 추세가 확인되면
+// 후보로 올리되, 시장 약세일 땐 한 번에 사지 말고 분할매수로 낮춘다.
+// 20일선 아래 종목은 null(보유 규칙상 다음 실행에 바로 매도되므로 추천하지 않음).
+function classifySignal(
+  s: ReturnType<typeof trendSignals>,
+  changePct: number,
+  indexAboveMa20: boolean,
+): { signal: CospickSignal; label: string } | null {
+  if (!s.aboveMa20) return null;
+
+  const overheatReasons: string[] = [];
+  if (changePct >= SURGE_LIMIT_PCT) overheatReasons.push(`당일 +${changePct.toFixed(1)}% 급등`);
+  if (s.rsi !== null && s.rsi >= RSI_OVERHEAT) overheatReasons.push(`RSI ${s.rsi.toFixed(0)}`);
+  if (s.ma20GapPct >= MA20_GAP_OVERHEAT_PCT) {
+    overheatReasons.push(`20일선 대비 +${s.ma20GapPct.toFixed(1)}% 이격`);
+  }
+  if (overheatReasons.length > 0) {
+    return { signal: "wait", label: `과열(${overheatReasons.join(", ")}) — 추격 매수 말고 눌림 대기` };
+  }
+
+  const confirmedUptrend = s.aboveMa60 && s.ma20Rising && (s.rsi ?? 50) >= RSI_WEAK;
+  const volumeBreakout = s.breakoutDaysAgo !== null && s.volumeRatio >= BREAKOUT_VOLUME_RATIO;
+
+  if (confirmedUptrend) {
+    return indexAboveMa20
+      ? { signal: "buy", label: "상승 추세 확인 — 매수 후보" }
+      : { signal: "split", label: "종목 상승 추세 확인, 시장은 약세 — 분할매수 후보" };
+  }
+  if (volumeBreakout) {
+    const when = s.breakoutDaysAgo === 0 ? "오늘" : `${s.breakoutDaysAgo}일 전`;
+    return {
+      signal: "split",
+      label: `${when} 20일선 거래량 동반 돌파(추세 초기) — 분할매수 후보`,
+    };
+  }
+
+  const missing: string[] = [];
+  if (!s.aboveMa60) missing.push("60일선 아래");
+  if (!s.ma20Rising) missing.push("20일선 하향/횡보");
+  if (s.rsi !== null && s.rsi < RSI_WEAK) missing.push(`RSI ${s.rsi.toFixed(0)} 약함`);
+  if (s.breakoutDaysAgo !== null) missing.push("돌파 거래량 부족");
+  return { signal: "wait", label: `추세 불확실(${missing.join(", ")}) — 확인 후 대기` };
 }
 
 function scoreVolume(volumes: number[], tradingValue: number) {
@@ -120,10 +221,8 @@ function scoreMarketMood(kospiAbove: boolean, kosdaqAbove: boolean) {
   return { score, reasons };
 }
 
+// 급등은 제외가 아니라 "과열 → 대기" 신호로 처리한다(classifySignal).
 function checkExclusion(item: KisVolumeRankItem): string | null {
-  if (item.changePct >= SURGE_LIMIT_PCT) {
-    return `당일 +${item.changePct.toFixed(1)}% 급등 — 단기 과열`;
-  }
   if (item.changePct <= CRASH_LIMIT_PCT) {
     return `당일 ${item.changePct.toFixed(1)}% 급락 — 악재 가능성`;
   }
@@ -145,14 +244,16 @@ export type CospickCandidate = {
   changePct: number;
   tradingValueLabel: string;
   trend: number[]; // 최근 20일 종가(스파크라인용)
-  score: { trend: number; volume: number; marketMood: number; total: number };
+  score: { trend: number; volume: number; momentum?: number; marketMood: number; total: number };
   reasons: string[];
-  caution?: string; // 급등락/유동성 부족 등으로 원래는 제외 대상이었지만 후보 부족으로 보충된 경우 사유
+  caution?: string; // 예전 스냅샷 호환용(급락/유동성 부족 주의 종목)
+  signal?: CospickSignal; // 12/3 도입 — 매수/분할매수/대기
+  signalLabel?: string;
 };
 
 export type CospickSnapshot = {
-  candidates: CospickCandidate[];
-  watchlist?: CospickCandidate[]; // 매수 추천을 쉬는 시장의 관심 종목(보유 추적 안 함, 도입 전 스냅샷엔 없음)
+  candidates: CospickCandidate[]; // 매수·분할매수 후보(보유 추적 대상)
+  watchlist?: CospickCandidate[]; // 대기 종목: 20일선 위지만 과열·추세 불확실(보유 추적 안 함)
   scanned: number;
   evaluated?: number; // 차트 조회에 성공한 종목 수(0이면 스캔 실패, 도입 전 스냅샷엔 없음)
   surgeExcluded?: number; // 당일 급등으로 후보에서 뺀 종목 수(이 필드 도입 전 스냅샷엔 없음)
@@ -165,25 +266,52 @@ type EvaluatedCandidate = {
   signals: ReturnType<typeof trendSignals>;
 };
 
+// 장중(09:00~15:30 KST) 실행이면 오늘 봉 거래량이 아직 일부만 쌓인 상태라, 경과 시간 비율로
+// 하루치를 환산한다. 안 그러면 09시대 실행에선 거래량 조건(돌파·1.5배)이 사실상 항상 실패한다.
+function projectTodayVolume(bars: { date: string; volume: number }[]): number[] {
+  const volumes = bars.map((b) => b.volume);
+  const now = new Date();
+  const kst = new Date(now.getTime() + 9 * 60 * 60 * 1000);
+  const today = kst.toISOString().slice(0, 10).replace(/-/g, "");
+  const minutes = kst.getUTCHours() * 60 + kst.getUTCMinutes() - 9 * 60;
+  const last = bars[bars.length - 1];
+  if (!last || last.date !== today || minutes <= 0 || minutes >= 390) return volumes;
+  volumes[volumes.length - 1] = last.volume * (390 / Math.max(minutes, 15));
+  return volumes;
+}
+
 // 제외 대상 종목도 차트 데이터가 있으면 평가 결과를 반환한다(null은 데이터 조회 실패만).
 async function evaluateCandidate(
   item: KisVolumeRankItem,
   market: "코스피" | "코스닥",
   mood: ReturnType<typeof scoreMarketMood>,
+  index: KisIndexStatus,
 ): Promise<EvaluatedCandidate | null> {
   const chart = await getDailyChart(item.code, 90);
   if (chart.length < 61) return null;
 
   const closes = chart.map((d) => d.close);
-  const volumes = chart.map((d) => d.volume);
+  const volumes = projectTodayVolume(chart);
+  const signals = trendSignals(closes, volumes);
 
   const trend = scoreTrend(closes);
   const volume = scoreVolume(volumes, item.tradingValue);
-  const total = Math.round(trend.score + volume.score + mood.score);
+  const momentum = scoreMomentum(signals.rsi);
+  const total = Math.round(trend.score + volume.score + momentum.score + mood.score);
 
   const exclusionReason = checkExclusion(item);
-  const reasons = [...trend.reasons, ...volume.reasons, ...mood.reasons];
-  if (exclusionReason) reasons.unshift(`⚠️ ${exclusionReason} — 주의 종목`);
+  const verdict = exclusionReason ? null : classifySignal(signals, item.changePct, index.aboveMa20);
+
+  const reasons = [...trend.reasons, ...volume.reasons, ...momentum.reasons];
+  if (index.return20d !== null) {
+    const stronger = signals.return20d > index.return20d;
+    reasons.push(
+      `20일 수익률 ${formatPct(signals.return20d)} (${market} ${formatPct(index.return20d)}) — 지수보다 ${
+        stronger ? "강함" : "약함"
+      }`,
+    );
+  }
+  reasons.push(...mood.reasons);
 
   return {
     candidate: {
@@ -194,11 +322,19 @@ async function evaluateCandidate(
       changePct: item.changePct,
       tradingValueLabel: formatEok(item.tradingValue),
       trend: closes.slice(-20),
-      score: { trend: trend.score, volume: volume.score, marketMood: mood.score, total },
+      score: {
+        trend: trend.score,
+        volume: volume.score,
+        momentum: momentum.score,
+        marketMood: mood.score,
+        total,
+      },
       reasons,
       caution: exclusionReason ?? undefined,
+      signal: verdict?.signal,
+      signalLabel: verdict?.label,
     },
-    signals: trendSignals(closes),
+    signals,
   };
 }
 
@@ -206,11 +342,15 @@ function formatPct(value: number) {
   return `${value >= 0 ? "+" : ""}${value.toFixed(1)}%`;
 }
 
-// 시장별 스크리닝. 2025-12~2026-10 일봉 비교에서 지수가 20일선 아래인 날의 매수는 어떤 종목
-// 선정 규칙으로도 안정적인 우위가 없었고, 쉬는 쪽이 손실을 가장 크게 줄였다. 그래서
-//  - 지수 20일선 위: 20일선 위이면서 제외 사유 없는 종목 중 점수 상위 3개를 추천
-//    (20일선 아래 종목은 보유 규칙상 다음 실행에 바로 매도되므로 추천하지 않는다)
-//  - 지수 20일선 아래: 매수 추천을 쉬고, 지수보다 강한 종목만 변동성 낮은 순으로 관심 종목에 표시
+const SIGNAL_RANK: Record<CospickSignal, number> = { buy: 0, split: 1, wait: 2 };
+
+// 시장별 스크리닝(12/3 개편). 예전엔 지수가 20일선 아래면 종목과 상관없이 매수 후보를 비웠는데
+// (11/1), 그러면 개별 종목이 20일선을 뚫고 올라와도 "현금 보유"만 떠서 기회를 다 놓쳤다.
+// 이제 시장 추세는 "얼마나 공격적으로 살지"만 정하고, 종목 선정은 종목 자체 신호로 한다.
+//  - 매수: 20·60일선 위 + 20일선 우상향 + RSI 45~70 + 과열 아님, 지수도 20일선 위
+//  - 분할매수: 위 조건인데 지수가 20일선 아래 / 또는 최근 3일 내 20일선 거래량 동반 돌파
+//  - 대기: 20일선 위지만 과열(급등·RSI 70↑·이격 10%↑)이거나 추세 불확실 — 추격 매수 금지
+// 매수·분할매수는 시장별 상위 3개를 보유 추적하고, 대기는 화면/알림에만 표시한다.
 async function pickMarketCandidates(
   universe: KisVolumeRankItem[],
   market: "코스피" | "코스닥",
@@ -225,7 +365,7 @@ async function pickMarketCandidates(
   const evaluated = await Promise.all(
     universe.map(async (item) => {
       try {
-        return await evaluateCandidate(item, market, mood);
+        return await evaluateCandidate(item, market, mood, index);
       } catch (error) {
         console.error(`cospick scoring failed for ${item.code}:`, error);
         return null;
@@ -234,36 +374,21 @@ async function pickMarketCandidates(
   );
 
   const scored = evaluated.filter((e): e is EvaluatedCandidate => e !== null);
-  const eligible = scored.filter((e) => !e.candidate.caution && e.signals.aboveMa20);
   const surgeExcluded = scored.filter((e) => e.candidate.changePct >= SURGE_LIMIT_PCT).length;
-  const base = { evaluated: scored.length, surgeExcluded };
+  const ranked = scored
+    .map((e) => e.candidate)
+    .filter((c) => c.signal)
+    .sort(
+      (a, b) =>
+        SIGNAL_RANK[a.signal!] - SIGNAL_RANK[b.signal!] || b.score.total - a.score.total,
+    );
 
-  if (index.aboveMa20) {
-    const picks = eligible
-      .map((e) => e.candidate)
-      .sort((a, b) => b.score.total - a.score.total)
-      .slice(0, 3);
-    return { ...base, picks, watchlist: [] };
-  }
-
-  const indexReturn = index.return20d;
-  if (indexReturn === null) return { ...base, picks: [], watchlist: [] };
-
-  const watchlist = eligible
-    .filter(
-      (e) =>
-        e.signals.aboveMa60 && e.signals.ma20Rising && e.signals.return20d > indexReturn,
-    )
-    .sort((a, b) => a.signals.volatility - b.signals.volatility)
-    .slice(0, WATCHLIST_PER_MARKET)
-    .map((e) => ({
-      ...e.candidate,
-      reasons: [
-        `지수보다 강함: 20일 ${formatPct(e.signals.return20d)} (${market} ${formatPct(indexReturn)})`,
-        ...e.candidate.reasons,
-      ],
-    }));
-  return { ...base, picks: [], watchlist };
+  return {
+    evaluated: scored.length,
+    surgeExcluded,
+    picks: ranked.filter((c) => c.signal !== "wait").slice(0, PICKS_PER_MARKET),
+    watchlist: ranked.filter((c) => c.signal === "wait").slice(0, WAIT_PER_MARKET),
+  };
 }
 
 // 코스피/코스닥을 각각 스캔해 3개씩(총 최대 6개) 후보를 뽑는다 — 통합 순위로 뽑으면

@@ -55,35 +55,36 @@ export async function GET(req: NextRequest) {
   const { snapshot, exitItems } = result;
 
   const { kospiAboveMa20, kosdaqAboveMa20 } = snapshot.marketMood;
+  const marketLine = `시장: 코스피 20일선 ${kospiAboveMa20 ? "위" : "아래"} · 코스닥 20일선 ${
+    kosdaqAboveMa20 ? "위" : "아래"
+  }`;
   const watchlist = snapshot.watchlist ?? [];
-  const watchLine =
+  const waitLine =
     watchlist.length > 0
-      ? `관심 종목(매수 신호 아님): ${watchlist.map((c) => `[${c.market}] ${c.name}`).join(", ")}`
+      ? `⏸ 대기(추격 매수 X): ${watchlist.map((c) => `[${c.market}] ${c.name}`).join(", ")}`
       : null;
+  const signalTag = { buy: "🟢매수", split: "🟡분할매수", wait: "⏸대기" } as const;
 
   let buySent: boolean;
   if (snapshot.candidates.length === 0) {
-    // 후보 0개는 스캔 실패, 하락장 매수 쉼, 조건 미달이 각각 다른 뜻이라 구분해 알린다.
-    let summary = "조건 충족 종목 없음 — 현금 보유";
-    if (snapshot.evaluated === 0) {
-      summary = "조건 충족 종목 없음 — 현금 보유 (원인: 스캔 실패로 추정)";
-    } else if (!kospiAboveMa20 && !kosdaqAboveMa20) {
-      summary = "코스피·코스닥 모두 20일선 아래 — 신규 매수 쉼, 현금 보유";
-    }
+    const summary =
+      snapshot.evaluated === 0
+        ? "스캔 실패로 추정 — KIS API 상태 확인 필요"
+        : "매수·분할매수 신호 종목 없음 — 신호 나올 때까지 대기";
     buySent = await sendNtfy(
       `코스픽 ${time} 매수 추천`,
-      [summary, watchLine].filter(Boolean).join("\n"),
+      [summary, waitLine, marketLine].filter(Boolean).join("\n"),
     );
   } else {
     const lines = snapshot.candidates.map(
       (c) =>
-        `[${c.market}] ${c.name} ${c.price.toLocaleString("ko-KR")}원 (${
-          c.changePct >= 0 ? "+" : ""
-        }${c.changePct}%) 점수 ${c.score.total}/${COSPICK_SCORE_MAX}`,
+        `${c.signal ? signalTag[c.signal] + " " : ""}[${c.market}] ${c.name} ${c.price.toLocaleString(
+          "ko-KR",
+        )}원 (${c.changePct >= 0 ? "+" : ""}${c.changePct}%) 점수 ${c.score.total}/${COSPICK_SCORE_MAX}`,
     );
     buySent = await sendNtfy(
       `코스픽 ${time} 매수 추천`,
-      [...lines, watchLine].filter(Boolean).join("\n"),
+      [...lines, waitLine, marketLine].filter(Boolean).join("\n"),
     );
   }
 
