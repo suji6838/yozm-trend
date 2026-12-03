@@ -1,6 +1,6 @@
 import { put, get } from "@vercel/blob";
 import { getOverseasDailyChart, KisOverseasDailyBar } from "./kis";
-import { sma, scoreTrend, classifyHolding, SURGE_LIMIT_PCT } from "./cospick";
+import { sma, rsi, scoreTrend, classifyHolding, SURGE_LIMIT_PCT, CospickSignal } from "./cospick";
 import { OVERSEAS_UNIVERSE, OverseasTicker } from "./overseasTickers";
 
 // 국내판과 달리 거래대금·시장분위기 점수는 뺀다 — 해외는 종목군 자체가 고정된 대형주
@@ -11,6 +11,32 @@ const VOLUME_MAX = 5;
 export const OVERSEAS_SCORE_MAX = TREND_MAX + VOLUME_MAX;
 
 const CRASH_LIMIT_PCT = -7; // 당일 -7% 이하 급락 → 주의 종목
+// 12/3 추가: 과열 판단(국내판과 같은 값) — 과열 종목은 후보에서 빼고 "대기"로 따로 보여준다.
+const RSI_OVERHEAT = 70;
+const MA20_GAP_OVERHEAT_PCT = 10;
+const WAIT_MAX = 3;
+
+// 12/3 추가: 시장 추세. KIS 해외 API엔 지수 일봉이 없어 지수 추종 ETF로 대신한다
+// (QQQ=나스닥100, SPY=S&P500 — SPY는 NYSE Arca 상장이라 거래소 코드 AMS).
+export type OverseasMarketStatus = { qqqAboveMa20: boolean; spyAboveMa20: boolean };
+
+async function getOverseasMarketStatus(): Promise<OverseasMarketStatus | null> {
+  try {
+    const [qqq, spy] = await Promise.all([
+      getOverseasDailyChart("NAS", "QQQ", 30),
+      getOverseasDailyChart("AMS", "SPY", 30),
+    ]);
+    if (qqq.length < 20 || spy.length < 20) return null;
+    const above = (bars: KisOverseasDailyBar[]) => {
+      const closes = bars.map((b) => b.close);
+      return closes[closes.length - 1] > sma(closes, 20);
+    };
+    return { qqqAboveMa20: above(qqq), spyAboveMa20: above(spy) };
+  } catch (error) {
+    console.error("overseas market status failed:", error);
+    return null;
+  }
+}
 
 function scoreVolume(volumes: number[]) {
   const reasons: string[] = [];
@@ -46,6 +72,9 @@ export type OverseasCandidate = {
   score: { trend: number; volume: number; total: number };
   reasons: string[];
   caution?: string;
+  signal?: CospickSignal; // 12/3 도입 — 매수/분할매수/대기
+  signalLabel?: string;
+  overheat?: string; // 과열 사유(있으면 대기)
 };
 
 export type OverseasExitItem = {
@@ -64,6 +93,8 @@ export type OverseasCospickSnapshot = {
   exitCheck: OverseasExitItem[];
   scanned: number;
   surgeExcluded?: number; // 당일 급등으로 후보에서 뺀 종목 수(이 필드 도입 전 스냅샷엔 없음)
+  waitlist?: OverseasCandidate[]; // 과열로 대기 중인 종목(보유 추적 안 함, 12/3 도입)
+  market?: OverseasMarketStatus | null; // QQQ·SPY 20일선 상태(조회 실패 시 null, 12/3 도입)
   generatedAt: string;
 };
 
@@ -86,6 +117,17 @@ async function evaluateTicker(
   const reasons = [...trend.reasons, ...volume.reasons];
   if (exclusionReason) reasons.unshift(`⚠️ ${exclusionReason} — 주의 종목`);
 
+  const rsiValue = rsi(closes);
+  const gapPct = (latest.close / sma(closes, 20) - 1) * 100;
+  if (rsiValue !== null) reasons.push(`RSI ${rsiValue.toFixed(0)}`);
+  reasons.push(`20일선 대비 ${gapPct >= 0 ? "+" : ""}${gapPct.toFixed(1)}%`);
+  const overheatReasons: string[] = [];
+  if (latest.changePct >= SURGE_LIMIT_PCT) {
+    overheatReasons.push(`당일 +${latest.changePct.toFixed(1)}% 급등`);
+  }
+  if (rsiValue !== null && rsiValue >= RSI_OVERHEAT) overheatReasons.push(`RSI ${rsiValue.toFixed(0)}`);
+  if (gapPct >= MA20_GAP_OVERHEAT_PCT) overheatReasons.push(`20일선 대비 +${gapPct.toFixed(1)}% 이격`);
+
   const candidate: OverseasCandidate = {
     symbol: ticker.symbol,
     exchange: ticker.exchange,
@@ -96,6 +138,7 @@ async function evaluateTicker(
     score: { trend: trend.score, volume: volume.score, total },
     reasons,
     caution: exclusionReason ?? undefined,
+    overheat: overheatReasons.length > 0 ? overheatReasons.join(", ") : undefined,
   };
   return { candidate, bars };
 }
@@ -134,6 +177,7 @@ async function buildOverseasSnapshot(): Promise<{
   snapshot: OverseasCospickSnapshot;
   positions: OverseasPosition[];
 }> {
+  const market = await getOverseasMarketStatus();
   const evaluated = await Promise.all(
     OVERSEAS_UNIVERSE.map(async (ticker) => {
       try {
@@ -146,14 +190,42 @@ async function buildOverseasSnapshot(): Promise<{
   );
 
   const scanned = evaluated.filter((e): e is NonNullable<typeof e> => e !== null);
-  // 국내판과 같이 당일 급등 종목은 후보가 3개 미만이 되더라도 보충에 쓰지 않는다.
-  const results = scanned
-    .map((e) => e.candidate)
-    .filter((c) => c.changePct < SURGE_LIMIT_PCT);
-  const surgeExcluded = scanned.length - results.length;
-  const clean = results.filter((c) => !c.caution).sort((a, b) => b.score.total - a.score.total);
-  const risky = results.filter((c) => c.caution).sort((a, b) => b.score.total - a.score.total);
-  const candidates = [...clean, ...risky].slice(0, 3);
+  // 선정 방식은 그대로(점수순 상위 3개, 급락 주의 종목은 부족할 때만 보충).
+  // 12/3부터 과열(당일 +5%↑·RSI 70↑·20일선 이격 10%↑) 종목은 후보 대신 "대기"로 보낸다.
+  const all = scanned.map((e) => e.candidate);
+  const results = all.filter((c) => !c.overheat);
+  const surgeExcluded = all.filter((c) => c.changePct >= SURGE_LIMIT_PCT).length;
+  const byScore = (a: OverseasCandidate, b: OverseasCandidate) => b.score.total - a.score.total;
+  const clean = results.filter((c) => !c.caution).sort(byScore);
+  const risky = results.filter((c) => c.caution).sort(byScore);
+
+  // 시장(QQQ·SPY 둘 다 20일선 위)이 좋으면 매수, 아니면 분할매수. 급락 주의 종목은 항상 분할매수.
+  const marketUp = market !== null && market.qqqAboveMa20 && market.spyAboveMa20;
+  const marketNote =
+    market === null
+      ? "시장 데이터 조회 실패"
+      : marketUp
+        ? "QQQ·SPY 20일선 위"
+        : `시장 약세(QQQ 20일선 ${market.qqqAboveMa20 ? "위" : "아래"}, SPY 20일선 ${
+            market.spyAboveMa20 ? "위" : "아래"
+          })`;
+  const candidates = [...clean, ...risky].slice(0, 3).map((c): OverseasCandidate => {
+    if (c.caution) {
+      return { ...c, signal: "split", signalLabel: `급락 주의 종목 — 분할매수 후보(${marketNote})` };
+    }
+    return marketUp
+      ? { ...c, signal: "buy", signalLabel: `${marketNote} — 매수 후보` }
+      : { ...c, signal: "split", signalLabel: `${marketNote} — 분할매수 후보` };
+  });
+  const waitlist = all
+    .filter((c) => c.overheat)
+    .sort(byScore)
+    .slice(0, WAIT_MAX)
+    .map((c): OverseasCandidate => ({
+      ...c,
+      signal: "wait",
+      signalLabel: `과열(${c.overheat}) — 추격 매수 말고 눌림 대기`,
+    }));
 
   // 보유 종목 체크: 추적 중인 종목을, 오늘 스캔에서 이미 받아온 전체 유니버스 일별시세로
   // 재평가한다. 해외는 전일 종가 기준으로만 다루므로(장중 실시간 조회 없음) 국내처럼 별도
@@ -225,6 +297,8 @@ async function buildOverseasSnapshot(): Promise<{
       exitCheck,
       scanned: OVERSEAS_UNIVERSE.length,
       surgeExcluded,
+      waitlist,
+      market,
       generatedAt: new Date().toISOString(),
     },
     positions: [...kept, ...added],

@@ -46,26 +46,37 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, error: message }, { status: 500 });
   }
 
-  let buySent: boolean;
-  if (snapshot.candidates.length === 0) {
-    // 스코어링에 최소 점수 기준이 없어(clean+risky 보충) 후보가 0개인 건 "조건 미달"이
-    // 아니라 전체 종목의 데이터 조회 자체가 실패했거나, 조회된 종목이 전부 당일 급등이라
-    // 제외됐다는 뜻이다 — 둘을 구분해 알린다.
-    buySent = await sendNtfy(
-      "해외 코스픽 매수 추천",
-      snapshot.surgeExcluded
-        ? `조건 충족 종목 없음 — 현금 보유 (원인: 급등 종목 ${snapshot.surgeExcluded}개 제외)`
-        : "조건 충족 종목 없음 — 현금 보유 (원인: 스캔 실패로 추정)",
-    );
-  } else {
-    const lines = snapshot.candidates.map(
-      (c) =>
-        `${c.name} $${c.price.toFixed(2)} (${c.changePct >= 0 ? "+" : ""}${c.changePct}%) 점수 ${
-          c.score.total
-        }/${OVERSEAS_SCORE_MAX}`,
-    );
-    buySent = await sendNtfy("해외 코스픽 매수 추천", lines.join("\n"));
-  }
+  // 국내판과 같이 매수 / 분할매수 / 대기를 항상 3개 섹션으로 보낸다(0개면 "없음").
+  const buys = snapshot.candidates.filter((c) => c.signal !== "split");
+  const splits = snapshot.candidates.filter((c) => c.signal === "split");
+  const waits = snapshot.waitlist ?? [];
+  const pct = (v: number) => `${v >= 0 ? "+" : ""}${v}%`;
+  const pickLine = (c: (typeof snapshot.candidates)[number]) =>
+    `· ${c.symbol} ${c.name} $${c.price.toFixed(2)} (${pct(c.changePct)}) 점수 ${c.score.total}/${OVERSEAS_SCORE_MAX}${
+      c.caution ? " ⚠️주의" : ""
+    }`;
+  const section = (title: string, lines: string[]) =>
+    [`${title} ${lines.length}`, ...(lines.length > 0 ? lines : ["· 없음"])];
+  const m = snapshot.market;
+  const marketLine = m
+    ? `시장: QQQ 20일선 ${m.qqqAboveMa20 ? "위" : "아래"} · SPY 20일선 ${m.spyAboveMa20 ? "위" : "아래"}`
+    : "시장: QQQ·SPY 조회 실패 — 분할매수로 표시";
+  const scanFailed = snapshot.candidates.length === 0 && waits.length === 0;
+  const body = scanFailed
+    ? ["스캔 실패로 추정 — KIS API 상태 확인 필요", marketLine]
+    : [
+        ...section("🟢 매수", buys.map(pickLine)),
+        ...section("🟡 분할매수", splits.map(pickLine)),
+        ...section(
+          "⏸ 대기(추격 매수 X)",
+          waits.map((c) => `· ${c.symbol} ${c.name} (${pct(c.changePct)}) ${c.signalLabel ?? ""}`),
+        ),
+        marketLine,
+      ];
+  const buySent = await sendNtfy(
+    `해외 코스픽 매수 ${buys.length} · 분할 ${splits.length} · 대기 ${waits.length}`,
+    body.join("\n"),
+  );
 
   let exitSent: boolean;
   if (snapshot.exitCheck.length === 0) {

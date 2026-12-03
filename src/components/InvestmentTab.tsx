@@ -231,6 +231,21 @@ function OverseasCandidateCard({
   const rising = candidate.changePct >= 0;
   return (
     <article className="flex flex-col gap-3 rounded-2xl border border-zinc-100 bg-white p-4 shadow-sm transition-all duration-200 hover:-translate-y-1 hover:shadow-lg hover:shadow-zinc-200/60">
+      {candidate.signalLabel && (
+        <span
+          className={`w-fit rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+            candidate.signal === "buy"
+              ? "bg-emerald-50 text-emerald-700"
+              : candidate.signal === "split"
+                ? "bg-amber-50 text-amber-700"
+                : "bg-zinc-100 text-zinc-600"
+          }`}
+        >
+          {candidate.signal === "buy" ? "🟢 매수" : candidate.signal === "split" ? "🟡 분할매수" : "⏸ 대기"}
+          {" — "}
+          {candidate.signalLabel}
+        </span>
+      )}
       {candidate.caution && (
         <span className="w-fit rounded-full bg-orange-50 px-2 py-0.5 text-[10px] font-semibold text-orange-600">
           ⚠️ 주의 종목 — {candidate.caution}
@@ -424,9 +439,17 @@ export default function InvestmentTab({
           </h2>
           <p className="relative mt-2 max-w-xl text-sm text-blue-100">
             실시간 시세가 아니라 미국장 마감 후 전일 종가로 계산합니다(한국시간 20:00 스캔).
-            추세·거래량(만점 {OVERSEAS_SCORE_MAX}점)만 반영한 버전입니다. 급등(+{SURGE_LIMIT_PCT}%↑)·급락(-7%↓)
-            종목은 후보에서 제외되지만, 3개 미만이면 주의 배지와 함께 보충됩니다.
+            추세·거래량(만점 {OVERSEAS_SCORE_MAX}점) 점수순으로 고르고, QQQ·SPY가 모두 20일선
+            위면 매수, 아니면 분할매수로 표시합니다. 과열(급등 +{SURGE_LIMIT_PCT}%↑·RSI 70↑·20일선 이격
+            10%↑) 종목은 후보 대신 대기로 보여주고, 급락(-7%↓) 종목은 후보가 3개 미만일 때만 주의
+            배지와 함께 보충됩니다.
           </p>
+          {overseasCospick?.market && (
+            <div className="relative mt-4 inline-flex flex-wrap items-center gap-2 rounded-xl bg-white/10 px-4 py-2 text-xs text-blue-50">
+              <span>QQQ 20일선 {overseasCospick.market.qqqAboveMa20 ? "위 🟢" : "아래 🔴"}</span>
+              <span>· SPY 20일선 {overseasCospick.market.spyAboveMa20 ? "위 🟢" : "아래 🔴"}</span>
+            </div>
+          )}
         </div>
 
         {!overseasCospick ? (
@@ -458,6 +481,20 @@ export default function InvestmentTab({
                 {overseasCospick.candidates.map((candidate, i) => (
                   <OverseasCandidateCard key={candidate.symbol} candidate={candidate} rank={i + 1} />
                 ))}
+              </div>
+            )}
+
+            {(overseasCospick.waitlist ?? []).length > 0 && (
+              <div className="mt-6">
+                <p className="text-xs font-semibold text-zinc-500">
+                  ⏸ 대기 종목 {overseasCospick.waitlist!.length} · 과열이라 눌림을 기다리는 종목
+                  (추격 매수 X, 보유 추적 대상 아님)
+                </p>
+                <div className="mt-2 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {overseasCospick.waitlist!.map((candidate, i) => (
+                    <OverseasCandidateCard key={candidate.symbol} candidate={candidate} rank={i + 1} />
+                  ))}
+                </div>
               </div>
             )}
 
