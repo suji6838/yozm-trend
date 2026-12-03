@@ -3,7 +3,7 @@ import { COSPICK_SCORE_MAX, refreshCospickAndExitCheck } from "@/lib/cospick";
 import { beginCronRun, getCronRuns, hasRecentOkRun } from "@/lib/cronRunLog";
 import { isDomesticMarketOpenToday } from "@/lib/kis";
 import { sendNtfy } from "@/lib/ntfy";
-import { kstHHmm } from "@/lib/time";
+import { kstHHmm, kstWindowStart } from "@/lib/time";
 
 // 30개 종목 스크리닝(거래량순위 2회 + 지수 2회 + 종목별 일별차트 최대 30회) +
 // 추적 중인 보유 종목 체크(종목당 1회, 최대 5거래일치 누적)를 한 요청에서 800ms 간격으로
@@ -17,6 +17,12 @@ export const maxDuration = 300;
 // 오전 실행(늦어도 ~11시)이 오후 13:40 실행을 막지 않게 한다.
 const SKIP_IF_OK_WITHIN_MS = 2 * 60 * 60 * 1000;
 
+// 실제 Vercel 도착 시각(12/3 기준): 09:10(본) / 11:06(백업) / 14:58(본) / 15:22(백업).
+const DOMESTIC_WINDOWS = [
+  { from: "09:00", to: "11:30" },
+  { from: "13:30", to: "15:40" },
+];
+
 export async function GET(req: NextRequest) {
   const auth = req.headers.get("authorization");
   if (auth !== `Bearer ${process.env.CRON_SECRET}`) {
@@ -27,7 +33,21 @@ export async function GET(req: NextRequest) {
   const isBackup = req.nextUrl.searchParams.get("backup") === "1";
   const runs = await getCronRuns("cospick");
   const finish = await beginCronRun("cospick", runs);
-  if (isBackup && hasRecentOkRun(runs, SKIP_IF_OK_WITHIN_MS)) {
+
+  // 국내 알림은 오전(09시대)·오후(14시대) 두 번만. 허용 시간대 밖에서 들어온 호출은 KIS를
+  // 부르지 않고 끝낸다(12/3: 늦게 도착한 예약 실행이 밤·새벽에 KIS 호출과 알림을 보내던 문제).
+  // 수동 점검이 필요할 때만 ?manual=1로 우회.
+  const windowStart = kstWindowStart(DOMESTIC_WINDOWS);
+  if (!windowStart && req.nextUrl.searchParams.get("manual") !== "1") {
+    await finish("skipped", `outside window ${kstHHmm()}`);
+    return NextResponse.json({ ok: true, skipped: true, reason: "outside window" });
+  }
+  // 같은 시간대에 이미 성공한 실행이 있으면 백업은 아무것도 하지 않는다(시간대당 알림 1회).
+  if (
+    isBackup &&
+    windowStart &&
+    hasRecentOkRun(runs, Math.min(SKIP_IF_OK_WITHIN_MS, Date.now() - windowStart.getTime()))
+  ) {
     await finish("skipped", "recent ok run");
     return NextResponse.json({ ok: true, skipped: true });
   }

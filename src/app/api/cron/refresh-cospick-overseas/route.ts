@@ -3,6 +3,7 @@ import { OVERSEAS_SCORE_MAX, refreshOverseasCospickSnapshot } from "@/lib/cospic
 import { beginCronRun, getCronRuns, hasRecentOkRun } from "@/lib/cronRunLog";
 import { isUsMarketOpenToday } from "@/lib/kis";
 import { sendNtfy } from "@/lib/ntfy";
+import { kstWindowStart } from "@/lib/time";
 
 // 50개 안팎 고정 종목 리스트를 순차 조회(약 800ms 간격)하므로 40~80초 정도 소요될 수 있어
 // 여유있게 설정. 매수 후보 스캔과 보유 종목(매도/홀딩) 체크를 같은 요청에서 함께 처리한다
@@ -26,6 +27,15 @@ export async function GET(req: NextRequest) {
   if (isBackup && hasRecentOkRun(runs, SKIP_IF_OK_WITHIN_MS)) {
     await finish("skipped", "recent ok run");
     return NextResponse.json({ ok: true, skipped: true });
+  }
+
+  // 해외 알림은 저녁 20시대 한 번만. 시간대 밖 호출은 KIS를 부르지 않는다(수동 점검은 ?manual=1).
+  if (
+    !kstWindowStart([{ from: "20:00", to: "23:30" }]) &&
+    req.nextUrl.searchParams.get("manual") !== "1"
+  ) {
+    await finish("skipped", "outside window");
+    return NextResponse.json({ ok: true, skipped: true, reason: "outside window" });
   }
 
   // 미국 휴장일에는 직전 거래일 데이터로 같은 추천이 반복될 뿐이라 스캔도 알림도 하지 않는다
