@@ -46,37 +46,36 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, error: message }, { status: 500 });
   }
 
-  // 국내판과 같이 매수 / 분할매수 / 대기를 항상 3개 섹션으로 보낸다(0개면 "없음").
-  const buys = snapshot.candidates.filter((c) => c.signal !== "split");
-  const splits = snapshot.candidates.filter((c) => c.signal === "split");
+  // 사용자 요청으로 기존 알림 형식 유지(종목 한 줄씩). 분할매수 종목만 끝에 표시하고,
+  // 과열 대기 종목은 맨 아래 한 줄로만 덧붙인다. QQQ·SPY는 시장 판단용이라 알림에 안 넣음.
   const waits = snapshot.waitlist ?? [];
-  const pct = (v: number) => `${v >= 0 ? "+" : ""}${v}%`;
-  const pickLine = (c: (typeof snapshot.candidates)[number]) =>
-    `· ${c.symbol} ${c.name} $${c.price.toFixed(2)} (${pct(c.changePct)}) 점수 ${c.score.total}/${OVERSEAS_SCORE_MAX}${
-      c.caution ? " ⚠️주의" : ""
-    }`;
-  const section = (title: string, lines: string[]) =>
-    [`${title} ${lines.length}`, ...(lines.length > 0 ? lines : ["· 없음"])];
-  const m = snapshot.market;
-  const marketLine = m
-    ? `시장: QQQ 20일선 ${m.qqqAboveMa20 ? "위" : "아래"} · SPY 20일선 ${m.spyAboveMa20 ? "위" : "아래"}`
-    : "시장: QQQ·SPY 조회 실패 — 분할매수로 표시";
-  const scanFailed = snapshot.candidates.length === 0 && waits.length === 0;
-  const body = scanFailed
-    ? ["스캔 실패로 추정 — KIS API 상태 확인 필요", marketLine]
-    : [
-        ...section("🟢 매수", buys.map(pickLine)),
-        ...section("🟡 분할매수", splits.map(pickLine)),
-        ...section(
-          "⏸ 대기(추격 매수 X)",
-          waits.map((c) => `· ${c.symbol} ${c.name} (${pct(c.changePct)}) ${c.signalLabel ?? ""}`),
-        ),
-        marketLine,
-      ];
-  const buySent = await sendNtfy(
-    `해외 코스픽 매수 ${buys.length} · 분할 ${splits.length} · 대기 ${waits.length}`,
-    body.join("\n"),
-  );
+  const waitLine =
+    waits.length > 0 ? `대기(과열): ${waits.map((c) => c.name).join(", ")}` : null;
+  let buySent: boolean;
+  if (snapshot.candidates.length === 0) {
+    buySent = await sendNtfy(
+      "해외 코스픽 매수 추천",
+      [
+        waits.length > 0
+          ? "조건 충족 종목 없음 (과열 종목만 있음)"
+          : "조건 충족 종목 없음 (원인: 스캔 실패로 추정)",
+        waitLine,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  } else {
+    const lines = snapshot.candidates.map(
+      (c) =>
+        `${c.name} $${c.price.toFixed(2)} (${c.changePct >= 0 ? "+" : ""}${c.changePct}%) 점수 ${
+          c.score.total
+        }/${OVERSEAS_SCORE_MAX}${c.signal === "split" ? " [분할매수]" : ""}`,
+    );
+    buySent = await sendNtfy(
+      "해외 코스픽 매수 추천",
+      [...lines, waitLine].filter(Boolean).join("\n"),
+    );
+  }
 
   let exitSent: boolean;
   if (snapshot.exitCheck.length === 0) {
