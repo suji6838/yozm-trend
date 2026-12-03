@@ -58,35 +58,35 @@ export async function GET(req: NextRequest) {
   const marketLine = `시장: 코스피 20일선 ${kospiAboveMa20 ? "위" : "아래"} · 코스닥 20일선 ${
     kosdaqAboveMa20 ? "위" : "아래"
   }`;
-  const watchlist = snapshot.watchlist ?? [];
-  const waitLine =
-    watchlist.length > 0
-      ? `⏸ 대기(추격 매수 X): ${watchlist.map((c) => `[${c.market}] ${c.name}`).join(", ")}`
-      : null;
-  const signalTag = { buy: "🟢매수", split: "🟡분할매수", wait: "⏸대기" } as const;
+  // 매수 / 분할매수 / 대기를 항상 3개 섹션으로 보낸다(0개여도 "없음"으로 표시해서
+  // 신호 체계가 돌고 있다는 걸 알림만 보고 알 수 있게).
+  const buys = snapshot.candidates.filter((c) => c.signal !== "split");
+  const splits = snapshot.candidates.filter((c) => c.signal === "split");
+  const waits = snapshot.watchlist ?? [];
+  const pct = (v: number) => `${v >= 0 ? "+" : ""}${v}%`;
+  const pickLine = (c: (typeof snapshot.candidates)[number]) =>
+    `· [${c.market}] ${c.name} ${c.price.toLocaleString("ko-KR")}원 (${pct(c.changePct)}) 점수 ${
+      c.score.total
+    }/${COSPICK_SCORE_MAX}`;
+  const section = (title: string, lines: string[]) =>
+    [`${title} ${lines.length}`, ...(lines.length > 0 ? lines : ["· 없음"])];
 
-  let buySent: boolean;
-  if (snapshot.candidates.length === 0) {
-    const summary =
-      snapshot.evaluated === 0
-        ? "스캔 실패로 추정 — KIS API 상태 확인 필요"
-        : "매수·분할매수 신호 종목 없음 — 신호 나올 때까지 대기";
-    buySent = await sendNtfy(
-      `코스픽 ${time} 매수 추천`,
-      [summary, waitLine, marketLine].filter(Boolean).join("\n"),
-    );
-  } else {
-    const lines = snapshot.candidates.map(
-      (c) =>
-        `${c.signal ? signalTag[c.signal] + " " : ""}[${c.market}] ${c.name} ${c.price.toLocaleString(
-          "ko-KR",
-        )}원 (${c.changePct >= 0 ? "+" : ""}${c.changePct}%) 점수 ${c.score.total}/${COSPICK_SCORE_MAX}`,
-    );
-    buySent = await sendNtfy(
-      `코스픽 ${time} 매수 추천`,
-      [...lines, waitLine, marketLine].filter(Boolean).join("\n"),
-    );
-  }
+  const body =
+    snapshot.evaluated === 0
+      ? ["스캔 실패로 추정 — KIS API 상태 확인 필요", marketLine]
+      : [
+          ...section("🟢 매수", buys.map(pickLine)),
+          ...section("🟡 분할매수", splits.map(pickLine)),
+          ...section(
+            "⏸ 대기(추격 매수 X)",
+            waits.map((c) => `· [${c.market}] ${c.name} (${pct(c.changePct)}) ${c.signalLabel ?? ""}`),
+          ),
+          marketLine,
+        ];
+  const buySent = await sendNtfy(
+    `코스픽 ${time} 매수 ${buys.length} · 분할 ${splits.length} · 대기 ${waits.length}`,
+    body.join("\n"),
+  );
 
   let exitSent: boolean;
   if (exitItems.length === 0) {
