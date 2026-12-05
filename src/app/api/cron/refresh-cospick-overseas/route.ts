@@ -3,7 +3,7 @@ import { OVERSEAS_SCORE_MAX, refreshOverseasCospickSnapshot } from "@/lib/cospic
 import { beginCronRun, getCronRuns, hasRecentOkRun } from "@/lib/cronRunLog";
 import { isUsMarketOpenToday } from "@/lib/kis";
 import { sendNtfy } from "@/lib/ntfy";
-import { kstWindowStart } from "@/lib/time";
+import { kstScheduledDelivery, kstWindowStart } from "@/lib/time";
 
 // 50개 안팎 고정 종목 리스트를 순차 조회(약 800ms 간격)하므로 40~80초 정도 소요될 수 있어
 // 여유있게 설정. 매수 후보 스캔과 보유 종목(매도/홀딩) 체크를 같은 요청에서 함께 처리한다
@@ -29,9 +29,12 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: true, skipped: true });
   }
 
-  // 해외 알림은 저녁 20시대 한 번만. 시간대 밖 호출은 KIS를 부르지 않는다(수동 점검은 ?manual=1).
+  // 해외 알림은 저녁 한 번만. 시간대 밖 호출은 KIS를 부르지 않는다(수동 점검은 ?manual=1).
+  // 12/5: 20:00 정각 도착을 위해 본 크론을 19시대(vercel.json "0 10")로 당겨 스캔하고, 알림은
+  // ntfy 예약 발송으로 20:00에 도착시킨다. 미국장 데이터는 한국 아침에 이미 확정된 전일 종가라
+  // 19시대에 스캔해도 결과가 같다. 19시대 실행이 실패하면 20시대 백업이 바로 보낸다.
   if (
-    !kstWindowStart([{ from: "20:00", to: "23:30" }]) &&
+    !kstWindowStart([{ from: "19:00", to: "23:30" }]) &&
     req.nextUrl.searchParams.get("manual") !== "1"
   ) {
     await finish("skipped", "outside window");
@@ -44,6 +47,8 @@ export async function GET(req: NextRequest) {
     await finish("skipped", "market closed");
     return NextResponse.json({ ok: true, skipped: true, reason: "market closed" });
   }
+
+  const deliverAt = kstScheduledDelivery("20:00");
 
   let snapshot;
   try {
@@ -73,6 +78,7 @@ export async function GET(req: NextRequest) {
       ]
         .filter(Boolean)
         .join("\n"),
+      deliverAt,
     );
   } else {
     const lines = snapshot.candidates.map(
@@ -84,12 +90,17 @@ export async function GET(req: NextRequest) {
     buySent = await sendNtfy(
       "해외 코스픽 매수 추천",
       [...lines, waitLine].filter(Boolean).join("\n"),
+      deliverAt,
     );
   }
 
   let exitSent: boolean;
   if (snapshot.exitCheck.length === 0) {
-    exitSent = await sendNtfy("해외 코스픽 보유 종목 체크", "추적 중인 추천 종목이 없습니다.");
+    exitSent = await sendNtfy(
+      "해외 코스픽 보유 종목 체크",
+      "추적 중인 추천 종목이 없습니다.",
+      deliverAt,
+    );
   } else {
     const lines = snapshot.exitCheck.map(
       (item) =>
@@ -101,6 +112,7 @@ export async function GET(req: NextRequest) {
     exitSent = await sendNtfy(
       `해외 코스픽 보유 종목 체크 (매도 ${sellCount} · 홀딩 ${snapshot.exitCheck.length - sellCount})`,
       lines.join("\n"),
+      deliverAt,
     );
   }
 

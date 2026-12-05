@@ -32,3 +32,16 @@ export function kstWindowStart(
   }
   return null;
 }
+
+// 오늘(한국시간) HH:mm 시각의 Date.
+export function kstTodayAt(hhmm: string, date: Date = new Date()): Date {
+  const [h, m] = hhmm.split(":").map(Number);
+  return new Date(date.getTime() + (h * 60 + m - kstMinutesOfDay(date)) * 60_000 - (date.getTime() % 60_000));
+}
+
+// 알림 예약 시각: 지금이 deliverHHmm 직전 1시간 안이면 그 시각(오늘), 아니면 null(바로 발송).
+export function kstScheduledDelivery(deliverHHmm: string, date: Date = new Date()): Date | null {
+  const target = kstTodayAt(deliverHHmm, date);
+  const ahead = target.getTime() - date.getTime();
+  return ahead > 0 && ahead <= 60 * 60_000 ? target : null;
+}
