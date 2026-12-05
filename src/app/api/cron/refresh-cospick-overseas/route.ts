@@ -60,7 +60,7 @@ export async function GET(req: NextRequest) {
   // 과열 대기 종목은 맨 아래 한 줄로만 덧붙인다. QQQ·SPY는 시장 판단용이라 알림에 안 넣음.
   const waits = snapshot.waitlist ?? [];
   const waitLine =
-    waits.length > 0 ? `대기(과열): ${waits.map((c) => c.name).join(", ")}` : null;
+    waits.length > 0 ? `⚪ 대기(과열): ${waits.map((c) => c.name).join(", ")}` : null;
   let buySent: boolean;
   if (snapshot.candidates.length === 0) {
     buySent = await sendNtfy(
@@ -77,7 +77,7 @@ export async function GET(req: NextRequest) {
   } else {
     const lines = snapshot.candidates.map(
       (c) =>
-        `${c.name} $${c.price.toFixed(2)} (${c.changePct >= 0 ? "+" : ""}${c.changePct}%) 점수 ${
+        `${c.signal === "split" ? "🟡" : "🟢"} ${c.name} $${c.price.toFixed(2)} (${c.changePct >= 0 ? "+" : ""}${c.changePct}%) 점수 ${
           c.score.total
         }/${OVERSEAS_SCORE_MAX}${c.signal === "split" ? " [분할매수]" : ""}`,
     );

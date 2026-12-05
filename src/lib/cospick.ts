@@ -1,6 +1,7 @@
 import { put, get } from "@vercel/blob";
 import {
   getVolumeRankUniverse,
+  getMarketCapUniverse,
   getIndexStatus,
   getDailyChart,
   getDailyChartWithPrice,
@@ -27,8 +28,16 @@ const MA20_GAP_OVERHEAT_PCT = 10; // 20일선 대비 이격 +10% 이상 → 과�
 const BREAKOUT_LOOKBACK = 3; // 최근 3거래일 안에 20일선을 상향 돌파했으면 "돌파 초기"
 const BREAKOUT_VOLUME_RATIO = 1.0; // 돌파일 거래량이 20일 평균 이상이면 돌파로 인정
 const BREAKOUT_SURGE_LIMIT_PCT = 15; // 돌파 종목은 당일 +15% 미만까지 과열로 보지 않음
+// 20일선 터치(눌림목): 최근 2거래일 안에 저가가 20일선 +1% 이내까지 내려왔다가 현재가는 20일선
+// 위로 지지된 종목. 상승 추세(20일선 우상향·60일선 위)일 때만 인정하고, 눌림 구간이라 RSI는
+// 45 대신 40까지 허용한다.
+const TOUCH_LOOKBACK = 2;
+const TOUCH_BAND_PCT = 1;
+const TOUCH_RSI_MIN = 40;
 const PICKS_PER_MARKET = 3;
 const WAIT_PER_MARKET = 3;
+// 코스피는 시총 상위 50위 안에서만 고른다(12/5 사용자 요청). 코스닥은 기존대로 거래대금 상위 15개.
+const KOSPI_MARKET_CAP_TOP = 50;
 
 const TRADING_VALUE_MIN = 30_000_000_000; // 300억: 이 미만이면 매수금지
 const TRADING_VALUE_GOOD = 100_000_000_000; // 1,000억: B 거래대금 가점 기준
@@ -101,10 +110,22 @@ export function rsi(closes: number[], period = 14): number | null {
   return 100 - 100 / (1 + avgGain / avgLoss);
 }
 
-function trendSignals(closes: number[], volumes: number[]) {
+function trendSignals(closes: number[], volumes: number[], lows: number[]) {
   const last = closes[closes.length - 1];
   const ma20Now = sma(closes, 20);
   const aboveMa20 = last > ma20Now;
+  // k거래일 전 봉의 저가가 그날 20일선 +1% 이내까지 내려왔는지(종가는 20일선 위 유지)
+  let touchDaysAgo: number | null = null;
+  if (aboveMa20) {
+    for (let k = 0; k < TOUCH_LOOKBACK; k++) {
+      const end = closes.length - k;
+      const ma = sma(closes.slice(0, end), 20);
+      if (closes[end - 1] > ma && lows[end - 1] <= ma * (1 + TOUCH_BAND_PCT / 100)) {
+        touchDaysAgo = k;
+        break;
+      }
+    }
+  }
   // k거래일 전 종가가 그때의 20일선 아래였는지
   const wasBelowMa20 = (k: number) => {
     const past = closes.slice(0, closes.length - k);
@@ -134,6 +155,7 @@ function trendSignals(closes: number[], volumes: number[]) {
     ma20GapPct: (last / ma20Now - 1) * 100,
     breakoutDaysAgo,
     breakoutVolumeRatio,
+    touchDaysAgo,
     rsi: rsi(closes),
     volumeRatio: avgVolume20 > 0 ? volumes[volumes.length - 1] / avgVolume20 : 0,
     return20d: (last / closes[closes.length - 21] - 1) * 100,
@@ -186,6 +208,15 @@ function classifySignal(
     return confirmedUptrend && indexAboveMa20
       ? { signal: "buy", label: `${when} 20일선 돌파(${vol}), 상승 추세 — 매수 후보` }
       : { signal: "split", label: `${when} 20일선 돌파(${vol}) 추세 초기 — 분할매수 후보` };
+  }
+  // 20일선 터치 후 지지(눌림목). 돌파가 아닌 이미 상승 추세 종목이 20일선까지 쉬었다 오는 자리.
+  const touch =
+    s.touchDaysAgo !== null && s.aboveMa60 && s.ma20Rising && (s.rsi ?? 50) >= TOUCH_RSI_MIN;
+  if (touch) {
+    const when = s.touchDaysAgo === 0 ? "오늘" : "어제";
+    return indexAboveMa20
+      ? { signal: "buy", label: `${when} 20일선 터치 후 지지(눌림목) — 매수 후보` }
+      : { signal: "split", label: `${when} 20일선 터치 후 지지(눌림목), 시장은 약세 — 분할매수 후보` };
   }
   if (confirmedUptrend) {
     return indexAboveMa20
@@ -266,6 +297,7 @@ export type CospickCandidate = {
   signal?: CospickSignal; // 12/3 도입 — 매수/분할매수/대기
   signalLabel?: string;
   breakout?: boolean; // 최근 3거래일 내 거래량 동반 20일선 돌파
+  touch?: boolean; // 최근 2거래일 내 20일선 터치 후 지지(눌림목)
 };
 
 export type CospickSnapshot = {
@@ -309,7 +341,11 @@ async function evaluateCandidate(
 
   const closes = chart.map((d) => d.close);
   const volumes = projectTodayVolume(chart);
-  const signals = trendSignals(closes, volumes);
+  const signals = trendSignals(
+    closes,
+    volumes,
+    chart.map((d) => d.low),
+  );
 
   const trend = scoreTrend(closes);
   const volume = scoreVolume(volumes, item.tradingValue);
@@ -352,6 +388,7 @@ async function evaluateCandidate(
       signalLabel: verdict?.label,
       breakout:
         signals.breakoutDaysAgo !== null && signals.breakoutVolumeRatio >= BREAKOUT_VOLUME_RATIO,
+      touch: verdict?.label.includes("20일선 터치") ?? false,
     },
     signals,
   };
@@ -368,6 +405,7 @@ const SIGNAL_RANK: Record<CospickSignal, number> = { buy: 0, split: 1, wait: 2 }
 // 이제 시장 추세는 "얼마나 공격적으로 살지"만 정하고, 종목 선정은 종목 자체 신호로 한다.
 //  - 매수: 20·60일선 위 + 20일선 우상향 + RSI 45~70 + 과열 아님, 지수도 20일선 위
 //  - 분할매수: 위 조건인데 지수가 20일선 아래 / 또는 최근 3일 내 20일선 거래량 동반 돌파
+//  - 20일선 터치(12/5): 상승 추세 종목이 최근 2일 내 20일선 +1%까지 눌렸다 지지 → 지수 위면 매수, 아래면 분할
 //  - 대기: 20일선 위지만 과열(급등·RSI 70↑·이격 10%↑)이거나 추세 불확실 — 추격 매수 금지
 // 매수·분할매수는 시장별 상위 3개를 보유 추적하고, 대기는 화면/알림에만 표시한다.
 async function pickMarketCandidates(
@@ -401,6 +439,7 @@ async function pickMarketCandidates(
       (a, b) =>
         SIGNAL_RANK[a.signal!] - SIGNAL_RANK[b.signal!] ||
         Number(!!b.breakout) - Number(!!a.breakout) ||
+        Number(!!b.touch) - Number(!!a.touch) ||
         b.score.total - a.score.total,
     );
 
@@ -412,11 +451,11 @@ async function pickMarketCandidates(
   };
 }
 
-// 코스피/코스닥을 각각 스캔해 3개씩(총 최대 6개) 후보를 뽑는다 — 통합 순위로 뽑으면
+// 코스피(시총 상위 50)/코스닥(거래대금 상위 15)을 각각 스캔해 3개씩(총 최대 6개) 후보를 뽑는다 — 통합 순위로 뽑으면
 // 거래대금이 큰 코스피가 코스닥 종목을 밀어내던 문제의 수정.
-async function buildCospickSnapshot(): Promise<CospickSnapshot> {
+export async function buildCospickSnapshot(): Promise<CospickSnapshot> {
   const [kospiUniverse, kosdaqUniverse, kospiIndex, kosdaqIndex] = await Promise.all([
-    getVolumeRankUniverse(15, "0001"),
+    getMarketCapUniverse(KOSPI_MARKET_CAP_TOP, "0001"),
     getVolumeRankUniverse(15, "1001"),
     getIndexStatus("0001"),
     getIndexStatus("1001"),
@@ -556,15 +595,15 @@ export type ExitCheckItem = {
 // 통화 무관 순수 함수라 해외판(cospickOverseas.ts)에서도 그대로 재사용한다.
 export function classifyHolding(price: number, entryPrice: number, ma20: number, heldDays: number) {
   const pct = ((price - entryPrice) / entryPrice) * 100;
-  if (pct >= TAKE_PROFIT_PCT) return { sell: true, action: `💰 익절 (+${TAKE_PROFIT_PCT}% 도달)` };
-  if (pct <= STOP_LOSS_PCT) return { sell: true, action: `🛑 손절 (${STOP_LOSS_PCT}% 이탈)` };
+  if (pct >= TAKE_PROFIT_PCT) return { sell: true, action: `🔴 익절 (+${TAKE_PROFIT_PCT}% 도달)` };
+  if (pct <= STOP_LOSS_PCT) return { sell: true, action: `🔴 손절 (${STOP_LOSS_PCT}% 이탈)` };
   if (price < ma20) return { sell: true, action: "🔴 매도 (20일선 이탈)" };
   if (heldDays >= MAX_HOLD_DAYS) {
-    return { sell: true, action: `⏰ 매도 (${MAX_HOLD_DAYS}거래일 경과)` };
+    return { sell: true, action: `🔴 매도 (${MAX_HOLD_DAYS}거래일 경과)` };
   }
   return {
     sell: false,
-    action: heldDays === 0 ? "🟢 홀딩 (당일 추천)" : `🟢 홀딩 (${heldDays}일차)`,
+    action: heldDays === 0 ? "🔵 홀딩 (당일 추천)" : `🔵 홀딩 (${heldDays}일차)`,
   };
 }
 

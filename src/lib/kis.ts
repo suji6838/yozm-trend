@@ -136,7 +136,7 @@ export async function getCurrentPrice(stockCode: string) {
   return data.output;
 }
 
-export type KisDailyBar = { date: string; close: number; volume: number };
+export type KisDailyBar = { date: string; close: number; low: number; volume: number };
 
 function yyyymmdd(d: Date) {
   return d.toISOString().slice(0, 10).replace(/-/g, "");
@@ -167,7 +167,7 @@ export async function getDailyChartWithPrice(stockCode: string, count = 20) {
     },
   )) as {
     output1?: { stck_prpr?: string };
-    output2: { stck_bsop_date: string; stck_clpr: string; acml_vol: string }[];
+    output2: { stck_bsop_date: string; stck_clpr: string; stck_lwpr?: string; acml_vol: string }[];
   };
 
   // output2는 최신일→과거 순으로 내려오므로, 최근 count개를 골라 과거→최신 순으로 뒤집음
@@ -179,6 +179,8 @@ export async function getDailyChartWithPrice(stockCode: string, count = 20) {
       (d): KisDailyBar => ({
         date: d.stck_bsop_date,
         close: Number(d.stck_clpr),
+        // 저가가 비어 오면 종가로 대신(터치 판정에서 자연스럽게 빠짐)
+        low: Number(d.stck_lwpr) || Number(d.stck_clpr),
         volume: Number(d.acml_vol),
       }),
     );
@@ -237,6 +239,76 @@ export async function getVolumeRankUniverse(limit = 20, market: "0000" | "0001" 
       tradingValue: Number(d.acml_tr_pbmn),
     }),
   );
+}
+
+// 시가총액 상위 API(FHPST01740000)는 한 번에 최대 30건만 주고 다음 조회가 안 된다.
+// 그래서 가격대별로 나눠 각 구간의 시총 상위 30개를 받은 뒤 합쳐서 시총순으로 다시 자른다.
+// 어떤 구간이 30건 꽉 찼는데 그 30위 시총이 최종 limit위보다 크면(=잘린 종목이 있을 수 있음)
+// 경고 로그를 남긴다 — 그때는 구간을 더 잘게 나눠야 한다.
+const MARKET_CAP_PRICE_BANDS: [string, string][] = [
+  ["", "50000"],
+  ["50000", "150000"],
+  ["150000", "400000"],
+  ["400000", ""],
+];
+
+export async function getMarketCapUniverse(
+  limit = 50,
+  market: "0001" | "1001" = "0001",
+): Promise<KisVolumeRankItem[]> {
+  type Row = {
+    mksc_shrn_iscd: string;
+    hts_kor_isnm: string;
+    stck_prpr: string;
+    prdy_ctrt: string;
+    acml_vol: string;
+    stck_avls: string; // 시가총액(억원)
+  };
+  const bands: Row[][] = [];
+  for (const [min, max] of MARKET_CAP_PRICE_BANDS) {
+    const data = (await kisFetch("/uapi/domestic-stock/v1/ranking/market-cap", "FHPST01740000", {
+      fid_input_price_2: max,
+      fid_cond_mrkt_div_code: "J",
+      fid_cond_scr_div_code: "20174",
+      fid_div_cls_code: "0",
+      fid_input_iscd: market,
+      fid_trgt_cls_code: "0",
+      fid_trgt_exls_cls_code: "0",
+      fid_input_price_1: min,
+      fid_vol_cnt: "",
+    })) as { output?: Row[] };
+    bands.push(data.output ?? []);
+  }
+
+  const byCode = new Map<string, Row>();
+  for (const row of bands.flat()) {
+    // 우선주(종목코드 끝자리가 0이 아님: 005935 삼성전자우, 005387 현대차2우B 등)는 제외
+    if (!row.mksc_shrn_iscd || !row.mksc_shrn_iscd.endsWith("0")) continue;
+    byCode.set(row.mksc_shrn_iscd, row);
+  }
+  const ranked = [...byCode.values()].sort((a, b) => Number(b.stck_avls) - Number(a.stck_avls));
+  const top = ranked.slice(0, limit);
+
+  const cutoff = Number(top[top.length - 1]?.stck_avls ?? 0);
+  bands.forEach((rows, i) => {
+    if (rows.length >= 30 && Number(rows[rows.length - 1].stck_avls) > cutoff) {
+      console.warn(`market-cap band ${MARKET_CAP_PRICE_BANDS[i].join("~")} may be truncated`);
+    }
+  });
+
+  return top.map((d) => {
+    const price = Number(d.stck_prpr);
+    const volume = Number(d.acml_vol);
+    return {
+      code: d.mksc_shrn_iscd,
+      name: d.hts_kor_isnm,
+      price,
+      changePct: Number(d.prdy_ctrt),
+      volume,
+      // 이 API엔 거래대금이 없어 누적거래량×현재가로 근사
+      tradingValue: price * volume,
+    };
+  });
 }
 
 export type KisOverseasPrice = {

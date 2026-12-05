@@ -98,7 +98,7 @@ export async function GET(req: NextRequest) {
           ...section("🟢 매수", buys.map(pickLine)),
           ...section("🟡 분할매수", splits.map(pickLine)),
           ...section(
-            "⏸ 대기(추격 매수 X)",
+            "⚪ 대기(추격 매수 X)",
             waits.map((c) => `· [${c.market}] ${c.name} (${pct(c.changePct)}) ${c.signalLabel ?? ""}`),
           ),
           marketLine,

@@ -139,7 +139,7 @@ function CandidateCard({
                 : "bg-zinc-100 text-zinc-600"
           }`}
         >
-          {candidate.signal === "buy" ? "🟢 매수" : candidate.signal === "split" ? "🟡 분할매수" : "⏸ 대기"}
+          {candidate.signal === "buy" ? "🟢 매수" : candidate.signal === "split" ? "🟡 분할매수" : "⚪ 대기"}
           {" — "}
           {candidate.signalLabel}
         </span>
@@ -241,7 +241,7 @@ function OverseasCandidateCard({
                 : "bg-zinc-100 text-zinc-600"
           }`}
         >
-          {candidate.signal === "buy" ? "🟢 매수" : candidate.signal === "split" ? "🟡 분할매수" : "⏸ 대기"}
+          {candidate.signal === "buy" ? "🟢 매수" : candidate.signal === "split" ? "🟡 분할매수" : "⚪ 대기"}
           {" — "}
           {candidate.signalLabel}
         </span>
@@ -337,12 +337,14 @@ export default function InvestmentTab({
           코스픽 · 14시 30분 매수 후보 스크리닝
         </p>
         <h2 className="relative mt-2 text-2xl font-bold text-white sm:text-3xl">
-          거래대금 상위 {scanned}개를 점검했습니다.
+          코스피 시총 상위 50·코스닥 거래대금 상위 15, {scanned}개를 점검했습니다.
         </h2>
         <p className="relative mt-2 max-w-xl text-sm text-blue-100">
           MA20·MA60·거래량·RSI·추세 강도(만점 {COSPICK_SCORE_MAX}점)로 종목별 신호를 냅니다.
           최근 3거래일 안에 거래량을 동반해 20일선을 돌파한 종목을 가장 먼저 올리고(분할매수,
-          시장·추세까지 좋으면 매수), 이미 20일선 위에서 상승 추세인 종목도 함께 봅니다. 과열(급등
+          시장·추세까지 좋으면 매수), 상승 추세 중 최근 2거래일 안에 20일선까지 눌렸다 지지된
+          종목(20일선 터치·눌림목)을 그다음으로 올립니다. 이미 20일선 위에서 상승 추세인 종목도 함께
+          봅니다. 과열(급등
           +{SURGE_LIMIT_PCT}%↑, 돌파 종목은 +15%↑·RSI 70↑·20일선 이격 10%↑)이거나 추세가
           불확실하면 대기입니다.
           급락(-7%↓)·거래대금 300억 미만·20일선 아래 종목은 제외합니다. 수급·뉴스는 아직 반영 전이라
@@ -392,7 +394,7 @@ export default function InvestmentTab({
       {watchlist.length > 0 && (
         <div className="mt-6">
           <p className="text-xs font-semibold text-zinc-500">
-            ⏸ 대기 종목 {watchlist.length} · 20일선 위지만 과열이거나 추세 확인이 더 필요한 종목
+            ⚪ 대기 종목 {watchlist.length} · 20일선 위지만 과열이거나 추세 확인이 더 필요한 종목
             (추격 매수 X, 보유 추적 대상 아님)
           </p>
           <div className="mt-2 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -487,7 +489,7 @@ export default function InvestmentTab({
             {(overseasCospick.waitlist ?? []).length > 0 && (
               <div className="mt-6">
                 <p className="text-xs font-semibold text-zinc-500">
-                  ⏸ 대기 종목 {overseasCospick.waitlist!.length} · 과열이라 눌림을 기다리는 종목
+                  ⚪ 대기 종목 {overseasCospick.waitlist!.length} · 과열이라 눌림을 기다리는 종목
                   (추격 매수 X, 보유 추적 대상 아님)
                 </p>
                 <div className="mt-2 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
