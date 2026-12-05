@@ -11,6 +11,20 @@ import TrendCard from "./TrendCard";
 import TrendClusterCard from "./TrendClusterCard";
 import InvestmentTab from "./InvestmentTab";
 
+// 서버(UTC)와 브라우저 시간대가 달라도 같은 값이 나오도록 한국 시간으로 고정한다.
+function formatUpdatedLabel(iso: string) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul",
+    month: "numeric",
+    day: "numeric",
+    weekday: "short",
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value;
+  return `${get("month")}월 ${get("day")}일 (${get("weekday")}) 업데이트`;
+}
+
 function formatTodayLabel() {
   const days = ["일", "월", "화", "수", "목", "금", "토"];
   const now = new Date();
@@ -142,6 +156,11 @@ export default function HomeClient({
             <span className="text-xs font-semibold tracking-wide text-indigo-600">
               오늘의 트렌드
             </span>
+            {formatUpdatedLabel(analysis.generatedAt) && (
+              <span className="text-xs text-zinc-400">
+                · {formatUpdatedLabel(analysis.generatedAt)}
+              </span>
+            )}
           </div>
           <div className="mt-3 space-y-4">
             {analysis.topTrends.map((trend, i) => (
