@@ -28,12 +28,15 @@ const MA20_GAP_OVERHEAT_PCT = 10; // 20일선 대비 이격 +10% 이상 → 과�
 const BREAKOUT_LOOKBACK = 3; // 최근 3거래일 안에 20일선을 상향 돌파했으면 "돌파 초기"
 const BREAKOUT_VOLUME_RATIO = 1.0; // 돌파일 거래량이 20일 평균 이상이면 돌파로 인정
 const BREAKOUT_SURGE_LIMIT_PCT = 15; // 돌파 종목은 당일 +15% 미만까지 과열로 보지 않음
-// 20일선 터치(눌림목): 최근 2거래일 안에 저가가 20일선 +1% 이내까지 내려왔다가 현재가는 20일선
-// 위로 지지된 종목. 상승 추세(20일선 우상향·60일선 위)일 때만 인정하고, 눌림 구간이라 RSI는
-// 45 대신 40까지 허용한다.
+// 60일선 터치 후 반등(12/5, 20일선 터치에서 교체): 최근 2거래일 안에 저가가 60일선 +3% 이내까지
+// 내려왔다가 종가는 60일선 위로 지지됐고, 60일선이 우상향이며, 이틀 연속 상승 + 당일 거래량이
+// 20일 평균 이상인 종목. 20일선 아래여도 인정하는 대신 이 종목들은 매도 기준을 20일선이 아닌
+// 60일선 이탈로 본다. 눌림 구간이라 RSI는 45 대신 40까지 허용한다.
+// (당일 상승만 보던 1차안은 60일선 근처에서 횡보하는 종목(KT&G)이 같은 신호를 반복해 강화함)
 const TOUCH_LOOKBACK = 2;
-const TOUCH_BAND_PCT = 1;
+const TOUCH_BAND_PCT = 3; // 12/5 사용자 요청으로 1% → 3%
 const TOUCH_RSI_MIN = 40;
+const TOUCH_VOLUME_RATIO = 1.0;
 const PICKS_PER_MARKET = 3;
 const WAIT_PER_MARKET = 3;
 // 코스피는 시총 상위 50위 안에서만 고른다(12/5 사용자 요청). 코스닥은 기존대로 거래대금 상위 15개.
@@ -114,14 +117,16 @@ function trendSignals(closes: number[], volumes: number[], lows: number[]) {
   const last = closes[closes.length - 1];
   const ma20Now = sma(closes, 20);
   const aboveMa20 = last > ma20Now;
-  // k거래일 전 봉의 저가가 그날 20일선 +1% 이내까지 내려왔는지(종가는 20일선 위 유지)
-  let touchDaysAgo: number | null = null;
-  if (aboveMa20) {
+  const ma60Now = sma(closes, 60);
+  const aboveMa60 = last > ma60Now;
+  // k거래일 전 봉의 저가가 그날 60일선 +3% 이내까지 내려왔는지(종가는 60일선 위 유지)
+  let touch60DaysAgo: number | null = null;
+  if (aboveMa60) {
     for (let k = 0; k < TOUCH_LOOKBACK; k++) {
       const end = closes.length - k;
-      const ma = sma(closes.slice(0, end), 20);
+      const ma = sma(closes.slice(0, end), 60);
       if (closes[end - 1] > ma && lows[end - 1] <= ma * (1 + TOUCH_BAND_PCT / 100)) {
-        touchDaysAgo = k;
+        touch60DaysAgo = k;
         break;
       }
     }
@@ -150,12 +155,15 @@ function trendSignals(closes: number[], volumes: number[], lows: number[]) {
   }
   return {
     aboveMa20,
-    aboveMa60: last > sma(closes, 60),
+    aboveMa60,
     ma20Rising: ma20Now > sma(closes.slice(0, -5), 20),
+    ma60Rising: ma60Now > sma(closes.slice(0, -5), 60),
     ma20GapPct: (last / ma20Now - 1) * 100,
     breakoutDaysAgo,
     breakoutVolumeRatio,
-    touchDaysAgo,
+    touch60DaysAgo,
+    // 전일 종가가 그 전날보다 올랐는지(60일선 터치 반등을 "이틀 연속 상승"으로 확인)
+    prevDayUp: closes[closes.length - 2] > closes[closes.length - 3],
     rsi: rsi(closes),
     volumeRatio: avgVolume20 > 0 ? volumes[volumes.length - 1] / avgVolume20 : 0,
     return20d: (last / closes[closes.length - 21] - 1) * 100,
@@ -175,12 +183,20 @@ export type CospickSignal = "buy" | "split" | "wait";
 // 시장 추세와 종목 신호를 분리해서 판정한다. 시장이 약해도 종목 자체 상승 추세가 확인되면
 // 후보로 올리되, 시장 약세일 땐 한 번에 사지 말고 분할매수로 낮춘다.
 // 20일선 아래 종목은 null(보유 규칙상 다음 실행에 바로 매도되므로 추천하지 않음).
+// 단, 60일선 터치 후 반등 종목은 예외 — 매도 기준을 60일선 이탈로 따로 추적한다.
 function classifySignal(
   s: ReturnType<typeof trendSignals>,
   changePct: number,
   indexAboveMa20: boolean,
-): { signal: CospickSignal; label: string } | null {
-  if (!s.aboveMa20) return null;
+): { signal: CospickSignal; label: string; touch60?: boolean } | null {
+  const touch60 =
+    s.touch60DaysAgo !== null &&
+    s.ma60Rising &&
+    changePct > 0 &&
+    s.prevDayUp &&
+    s.volumeRatio >= TOUCH_VOLUME_RATIO &&
+    (s.rsi ?? 50) >= TOUCH_RSI_MIN;
+  if (!s.aboveMa20 && !touch60) return null;
 
   // 20일선 돌파 초기(최근 3거래일 내, 돌파일 거래량 평균 이상). 돌파일은 보통 크게 오르는
   // 날이라 일반 급등 기준(+5%)을 그대로 쓰면 돌파 종목을 전부 놓친다(11/30 일제 돌파 때
@@ -209,14 +225,13 @@ function classifySignal(
       ? { signal: "buy", label: `${when} 20일선 돌파(${vol}), 상승 추세 — 매수 후보` }
       : { signal: "split", label: `${when} 20일선 돌파(${vol}) 추세 초기 — 분할매수 후보` };
   }
-  // 20일선 터치 후 지지(눌림목). 돌파가 아닌 이미 상승 추세 종목이 20일선까지 쉬었다 오는 자리.
-  const touch =
-    s.touchDaysAgo !== null && s.aboveMa60 && s.ma20Rising && (s.rsi ?? 50) >= TOUCH_RSI_MIN;
-  if (touch) {
-    const when = s.touchDaysAgo === 0 ? "오늘" : "어제";
+  // 60일선 터치 후 반등. 우상향 중인 60일선까지 눌렸다가 거래량을 동반해 이틀 연속 오르는 자리.
+  if (touch60) {
+    const when = s.touch60DaysAgo === 0 ? "오늘" : "어제";
+    const rebound = `${when} 60일선 터치 후 이틀 연속 반등(거래량 ${s.volumeRatio.toFixed(1)}배)`;
     return indexAboveMa20
-      ? { signal: "buy", label: `${when} 20일선 터치 후 지지(눌림목) — 매수 후보` }
-      : { signal: "split", label: `${when} 20일선 터치 후 지지(눌림목), 시장은 약세 — 분할매수 후보` };
+      ? { signal: "buy", label: `${rebound} — 매수 후보`, touch60 }
+      : { signal: "split", label: `${rebound}, 시장은 약세 — 분할매수 후보`, touch60 };
   }
   if (confirmedUptrend) {
     return indexAboveMa20
@@ -297,7 +312,7 @@ export type CospickCandidate = {
   signal?: CospickSignal; // 12/3 도입 — 매수/분할매수/대기
   signalLabel?: string;
   breakout?: boolean; // 최근 3거래일 내 거래량 동반 20일선 돌파
-  touch?: boolean; // 최근 2거래일 내 20일선 터치 후 지지(눌림목)
+  touch?: boolean; // 60일선 터치 후 반등 — 보유 시 매도 기준이 60일선 이탈
 };
 
 export type CospickSnapshot = {
@@ -388,7 +403,7 @@ async function evaluateCandidate(
       signalLabel: verdict?.label,
       breakout:
         signals.breakoutDaysAgo !== null && signals.breakoutVolumeRatio >= BREAKOUT_VOLUME_RATIO,
-      touch: verdict?.label.includes("20일선 터치") ?? false,
+      touch: verdict?.touch60 ?? false,
     },
     signals,
   };
@@ -405,7 +420,8 @@ const SIGNAL_RANK: Record<CospickSignal, number> = { buy: 0, split: 1, wait: 2 }
 // 이제 시장 추세는 "얼마나 공격적으로 살지"만 정하고, 종목 선정은 종목 자체 신호로 한다.
 //  - 매수: 20·60일선 위 + 20일선 우상향 + RSI 45~70 + 과열 아님, 지수도 20일선 위
 //  - 분할매수: 위 조건인데 지수가 20일선 아래 / 또는 최근 3일 내 20일선 거래량 동반 돌파
-//  - 20일선 터치(12/5): 상승 추세 종목이 최근 2일 내 20일선 +1%까지 눌렸다 지지 → 지수 위면 매수, 아래면 분할
+//  - 60일선 터치 후 반등(12/5): 60일선 우상향 + 최근 2일 내 60일선 +3%까지 눌림 + 이틀 연속 상승·거래량
+//    평균 이상 → 지수 위면 매수, 아래면 분할(20일선 아래여도 인정, 매도는 60일선 이탈 기준)
 //  - 대기: 20일선 위지만 과열(급등·RSI 70↑·이격 10%↑)이거나 추세 불확실 — 추격 매수 금지
 // 매수·분할매수는 시장별 상위 3개를 보유 추적하고, 대기는 화면/알림에만 표시한다.
 async function pickMarketCandidates(
@@ -593,11 +609,18 @@ export type ExitCheckItem = {
 };
 
 // 통화 무관 순수 함수라 해외판(cospickOverseas.ts)에서도 그대로 재사용한다.
-export function classifyHolding(price: number, entryPrice: number, ma20: number, heldDays: number) {
+// exitMa/exitMaPeriod: 이탈 판정 이동평균(기본 20일선, 60일선 터치로 산 종목은 60일선).
+export function classifyHolding(
+  price: number,
+  entryPrice: number,
+  exitMa: number,
+  heldDays: number,
+  exitMaPeriod: 20 | 60 = 20,
+) {
   const pct = ((price - entryPrice) / entryPrice) * 100;
   if (pct >= TAKE_PROFIT_PCT) return { sell: true, action: `🔴 익절 (+${TAKE_PROFIT_PCT}% 도달)` };
   if (pct <= STOP_LOSS_PCT) return { sell: true, action: `🔴 손절 (${STOP_LOSS_PCT}% 이탈)` };
-  if (price < ma20) return { sell: true, action: "🔴 매도 (20일선 이탈)" };
+  if (price < exitMa) return { sell: true, action: `🔴 매도 (${exitMaPeriod}일선 이탈)` };
   if (heldDays >= MAX_HOLD_DAYS) {
     return { sell: true, action: `🔴 매도 (${MAX_HOLD_DAYS}거래일 경과)` };
   }
@@ -612,6 +635,7 @@ type CospickPosition = {
   name: string;
   entryPrice: number; // 최초 추천 시점 스캔가(매수가로 가정)
   entryDate: string; // YYYYMMDD (한국시간 기준)
+  exitMa?: 60; // 60일선 터치 후 반등으로 담은 종목(12/5~) — 20일선 대신 60일선 이탈로 매도
 };
 
 const POSITIONS_PATHNAME = "cospick-positions.json";
@@ -646,13 +670,14 @@ async function evaluatePosition(position: CospickPosition, today: string): Promi
     entryPrice: position.entryPrice,
   };
   try {
-    const { bars, currentPrice } = await getDailyChartWithPrice(position.code, 30);
+    const period = position.exitMa ?? 20;
+    const { bars, currentPrice } = await getDailyChartWithPrice(position.code, period + 10);
     if (bars.length === 0 || currentPrice <= 0) throw new Error("no chart data");
 
     // 장중에는 오늘 일봉이 아직 확정 전이라, 오늘 봉은 빼고 현재가를 마지막 값으로 넣어
-    // 20일선을 계산한다(휴장일이면 오늘 봉이 없어 직전 거래일 기준 그대로).
+    // 이동평균을 계산한다(휴장일이면 오늘 봉이 없어 직전 거래일 기준 그대로).
     const pastCloses = bars.filter((b) => b.date < today).map((b) => b.close);
-    const ma20 = sma([...pastCloses.slice(-19), currentPrice], 20);
+    const exitMa = sma([...pastCloses.slice(-(period - 1)), currentPrice], period);
     const heldDays = bars.filter((b) => b.date > position.entryDate).length;
     const pct = ((currentPrice - position.entryPrice) / position.entryPrice) * 100;
 
@@ -661,7 +686,7 @@ async function evaluatePosition(position: CospickPosition, today: string): Promi
       currentPrice,
       changePct: Math.round(pct * 100) / 100,
       heldDays,
-      ...classifyHolding(currentPrice, position.entryPrice, ma20, heldDays),
+      ...classifyHolding(currentPrice, position.entryPrice, exitMa, heldDays, period),
     };
   } catch (error) {
     // 한 종목 조회 실패로 전체 체크가 죽지 않게 하고, 종목은 목록에 남겨 다음 실행에서 재평가.
@@ -744,7 +769,15 @@ export async function refreshCospickAndExitCheck(): Promise<CospickRefreshResult
   const heldCodes = new Set(kept.map((p) => p.code));
   const added = snapshot.candidates
     .filter((c) => !heldCodes.has(c.code) && !soldCodes.has(c.code))
-    .map((c) => ({ code: c.code, name: c.name, entryPrice: c.price, entryDate: today }));
+    .map(
+      (c): CospickPosition => ({
+        code: c.code,
+        name: c.name,
+        entryPrice: c.price,
+        entryDate: today,
+        ...(c.touch ? { exitMa: 60 as const } : {}),
+      }),
+    );
   if (added.length > 0) await savePositions([...kept, ...added]);
 
   return { snapshot, exitItems };
