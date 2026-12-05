@@ -5,7 +5,7 @@ import { put, get } from "@vercel/blob";
 // 알림 전송만 실패했는지"를 나중에 구분할 방법이 없었다. 시작 시점과 종료 시점을 각각
 // Blob에 남겨, status가 "started"로 남아 있으면 중간에 죽은 것, 기록 자체가 없으면
 // 호출이 안 된 것으로 판별한다.
-export type CronJob = "cospick" | "cospick-overseas";
+export type CronJob = "cospick" | "cospick-overseas" | "trends";
 
 export type CronRun = {
   startedAt: string;

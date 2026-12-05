@@ -544,22 +544,52 @@ export async function getDailyAnalysis(): Promise<DailyAnalysis | null> {
 // cron은 매일 호출되지만(달력 날짜 기반 "3일마다"는 월경계에서 간격이 틀어짐),
 // 마지막 성공 생성 후 이만큼 안 지났으면 재생성하지 않고 그대로 둔다 —
 // 실제 갱신 주기는 이 값으로만 결정된다.
-const REFRESH_INTERVAL_MS = 3 * 24 * 60 * 60 * 1000;
+// 크론은 매일 거의 같은 시각(±몇 분)에 도는데, 정확히 3일로 비교하면 3일째 날엔
+// 몇 초 차이로 "아직 안 지남" 판정이 나 하루씩 밀렸다(실제 주기 4일). 3시간 여유를 둬
+// 3일째 크론에서 확실히 갱신되게 한다.
+const REFRESH_INTERVAL_MS = 3 * 24 * 60 * 60 * 1000 - 3 * 60 * 60 * 1000;
+
+export type RefreshOutcome = {
+  analysis: DailyAnalysis;
+  // refreshed: 새로 생성·저장 / skipped: 아직 갱신 주기 전 /
+  // failed: 생성 실패 → 이전 결과 유지(다음 날 크론이 다시 시도)
+  status: "refreshed" | "skipped" | "failed";
+  detail?: string;
+};
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
 
 // cron 전용 — 실제로 구글 뉴스+Gemini를 호출해 새로 분석하고 Blob에 저장한다.
 // Gemini 호출이 실패(할당량 소진 등)해도, 기존에 저장돼 있던 마지막 성공 결과를
 // 그대로 유지(덮어쓰지 않음)하고 그 값을 반환한다.
-export async function refreshDailyAnalysis(): Promise<DailyAnalysis> {
+export async function refreshDailyAnalysis(): Promise<RefreshOutcome> {
   const existing = await getDailyAnalysis();
   if (existing) {
     const age = Date.now() - new Date(existing.generatedAt).getTime();
-    if (age < REFRESH_INTERVAL_MS) return existing;
+    if (age < REFRESH_INTERVAL_MS) {
+      return {
+        analysis: existing,
+        status: "skipped",
+        detail: `last generated ${existing.generatedAt}`,
+      };
+    }
   }
 
-  const [corpus, history] = await Promise.all([
-    getNewsCorpus(),
-    getTopicHistory(),
-  ]);
+  let corpus: Awaited<ReturnType<typeof getNewsCorpus>>;
+  let history: TopicHistoryEntry[];
+  try {
+    [corpus, history] = await Promise.all([getNewsCorpus(), getTopicHistory()]);
+  } catch (error) {
+    if (!existing) throw error;
+    console.error("News corpus fetch failed, keeping last-good analysis:", error);
+    return {
+      analysis: existing,
+      status: "failed",
+      detail: `news: ${errorMessage(error)}`,
+    };
+  }
   const [pool, momentum] = await Promise.all([
     getCandidatePool(corpus, 6),
     getMomentumSeries(corpus),
@@ -584,15 +614,20 @@ export async function refreshDailyAnalysis(): Promise<DailyAnalysis> {
         })),
       });
     }
-    return analysis;
+    return {
+      analysis,
+      status: "refreshed",
+      detail: `trends ${analysis.trends.length}, topTrends ${analysis.topTrends.length}`,
+    };
   } catch (error) {
     console.error(
       "Combined Gemini curation failed, falling back to last-good analysis:",
       error,
     );
+    const detail = `gemini: ${errorMessage(error)}`;
     // 이전에 성공한 분석 결과가 있으면 그걸 그대로 유지.
     const lastGood = await getDailyAnalysis();
-    if (lastGood) return lastGood;
+    if (lastGood) return { analysis: lastGood, status: "failed", detail };
 
     // 저장된 결과조차 없을 때만(최초 실행 등) 원문 후보 기사를 그대로 노출하고 저장.
     const fallback: DailyAnalysis = {
@@ -603,6 +638,6 @@ export async function refreshDailyAnalysis(): Promise<DailyAnalysis> {
       generatedAt: new Date().toISOString(),
     };
     await saveAnalysis(fallback);
-    return fallback;
+    return { analysis: fallback, status: "failed", detail };
   }
 }
