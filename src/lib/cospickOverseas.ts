@@ -38,6 +38,12 @@ async function getOverseasMarketStatus(): Promise<OverseasMarketStatus | null> {
   }
 }
 
+// 화면·알림 표기: "Honeywell (산업재)"
+function displayName(ticker: OverseasTicker) {
+  return `${ticker.name} (${ticker.sector})`;
+}
+const DISPLAY_NAME_BY_SYMBOL = new Map(OVERSEAS_UNIVERSE.map((t) => [t.symbol, displayName(t)]));
+
 function scoreVolume(volumes: number[]) {
   const reasons: string[] = [];
   let score = 0;
@@ -131,7 +137,7 @@ async function evaluateTicker(
   const candidate: OverseasCandidate = {
     symbol: ticker.symbol,
     exchange: ticker.exchange,
-    name: ticker.name,
+    name: displayName(ticker),
     price: latest.close,
     changePct: latest.changePct,
     trend: closes.slice(-20),
@@ -263,7 +269,8 @@ async function buildOverseasSnapshot(): Promise<{
     const verdict = classifyHolding(price, position.entryPrice, ma20, heldDays);
     exitCheck.push({
       symbol: position.symbol,
-      name: position.name,
+      // 섹터 표기 도입(12/5) 전에 담긴 종목도 새 이름으로 보이게 유니버스에서 다시 찾는다
+      name: DISPLAY_NAME_BY_SYMBOL.get(position.symbol) ?? position.name,
       entryPrice: position.entryPrice,
       currentPrice: price,
       changePct: Math.round(pct * 100) / 100,
